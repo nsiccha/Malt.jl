@@ -17,6 +17,8 @@ include("starting.jl")
 v()
 include("stdout.jl")
 v()
+include("running_process.jl")
+v()
 include("benchmark.jl")
 v()
 

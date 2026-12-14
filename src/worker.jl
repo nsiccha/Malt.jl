@@ -40,6 +40,11 @@ function serve(server::Sockets.TCPServer)
     io = Sockets.accept(server)
     @debug("WORKER: New connection", io)
 
+    serve(io)
+end
+
+function serve(io::Sockets.TCPSocket)
+
     # Set network parameters, this is copied from Distributed
     Sockets.nagle(io, false)
     Sockets.quickack(io, true)

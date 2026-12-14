@@ -99,10 +99,40 @@ Malt.Worker(0x0000, Process(`…`, ProcessRunning))
 - `monitor_stdout::Bool=true`: Whether to print the stdout of the worker process to the main process's stdout. When set to `false`, you can access the stdout `Pipe` via the `worker.stdout` field after creation.
 - `monitor_stderr::Bool=true`: Same for `stderr`.
 - `connect_timeout::Real`: How many seconds to wait for the worker process to start and report its port before killing it. Defaults to the `JULIA_WORKER_TIMEOUT` environment variable, which `Distributed` (and so `Malt.DistributedStdlibWorker`) also uses, or 30 seconds if it is not set. If the worker process exits before that, the constructor throws right away.
+
+---
+
+    Malt.Worker(socket::Sockets.TCPSocket, proc; kwargs...)
+
+Create a `Worker` for a worker process that is already running, instead of starting a new one. Use this when you start the worker process yourself.
+
+`socket` is a connection to the worker process. The worker process runs Malt's `src/worker.jl`, or its own script that includes that file and calls `serve(io)` with the connection that it accepted.
+
+`proc` is the worker process: a `Base.Process`, or any other object with methods for `Base.process_running`, `Base.kill` and `Base.getpid`.
+
+After this, the `Worker` is the same as one that Malt started. In particular, `Malt.stop` stops the process, also when the manager exits.
+
+# Examples
+
+```julia
+worker_jl = joinpath(dirname(pathof(Malt)), "worker.jl")
+out = Pipe()
+proc = run(pipeline(`julia --startup-file=no \$worker_jl`; stdout=out), wait=false)
+port = parse(UInt16, readline(out))
+
+w = Malt.Worker(Sockets.connect(port), proc; stdout=out)
+```
+
+# Keyword arguments
+- `stdout::Union{Nothing,IO}=nothing`: A stream to read the stdout of the worker process from, available as `worker.stdout`.
+- `stderr::Union{Nothing,IO}=nothing`: Same for `stderr`.
+- `monitor_stdout::Bool=true`: Whether to print what the worker process writes to `stdout` to the main process's stdout.
+- `monitor_stderr::Bool=true`: Same for `stderr`.
 """
 mutable struct Worker <: AbstractWorker
     port::UInt16
-    proc::Base.Process
+    # A `Base.Process`, or what the caller of `Worker(socket, proc)` passed
+    proc::Any
     proc_pid::Int32
 
     current_socket::Sockets.TCPSocket
@@ -112,8 +142,8 @@ mutable struct Worker <: AbstractWorker
     expected_replies::Dict{MsgID,Channel{WorkerResult}}
 
     # Pipes used for collecting the stdout/stderr of the process
-    stdout::Pipe
-    stderr::Pipe
+    stdout::Union{Nothing,IO}
+    stderr::Union{Nothing,IO}
     
     function Worker(
         ;
@@ -163,20 +193,32 @@ mutable struct Worker <: AbstractWorker
 
         # Connect
         socket = Sockets.connect(port)
+
+        return Worker(socket, proc; stdout=_stdout, stderr=_stderr, monitor_stdout, monitor_stderr)
+    end
+
+    function Worker(
+        socket::Sockets.TCPSocket,
+        proc;
+        stdout::Union{Nothing,IO}=nothing,
+        stderr::Union{Nothing,IO}=nothing,
+        monitor_stdout::Bool=true,
+        monitor_stderr::Bool=true,
+        )
         _buffer_writes(socket)
 
 
         # There's no reason to keep the worker process alive after the manager loses its handle.
         w = finalizer(w -> @async(stop(w)),
             new(
-                port,
+                Sockets.getpeername(socket)[2],
                 proc,
                 getpid(proc),
                 socket,
                 MsgID(0),
                 Dict{MsgID,Channel{WorkerResult}}(),
-                _stdout,
-                _stderr
+                stdout,
+                stderr
             )
         )
         atexit(() -> stop(w))
@@ -207,7 +249,7 @@ end
 Base.summary(io::IO, w::Worker) = write(io, "Malt.Worker on port $(w.port) with PID $(w.proc_pid)")
 
 function _stdio_loop(worker::Worker; monitor_stdout::Bool, monitor_stderr::Bool)
-    monitor_stdout && @async while isopen(worker.stdout) && isrunning(worker)
+    monitor_stdout && worker.stdout !== nothing && @async while isopen(worker.stdout) && isrunning(worker)
         try
             bytes = readline(worker.stdout)
             c = get(stdout, :color, false) === true
@@ -218,7 +260,7 @@ function _stdio_loop(worker::Worker; monitor_stdout::Bool, monitor_stderr::Bool)
             break
         end
     end
-    monitor_stderr && @async while isopen(worker.stderr) && isrunning(worker)
+    monitor_stderr && worker.stderr !== nothing && @async while isopen(worker.stderr) && isrunning(worker)
         try
             bytes = readline(worker.stderr)
             c = get(stderr, :color, false) === true
