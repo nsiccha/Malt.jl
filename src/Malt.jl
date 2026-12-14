@@ -81,9 +81,132 @@ __iNtErNaL_get_running_procs() = Base.@lock procs_lock filter!(Base.process_runn
 _default_connect_timeout() = parse(Float64, get(ENV, "JULIA_WORKER_TIMEOUT", "30.0"))
 
 """
-    Malt.Worker()
+    Malt.ExternalProcess(pid::Integer)
 
-Create a new `Worker`. A `Worker` struct is a handle to a (separate) Julia process.
+Process handle for an already-running worker process identified by `pid`.
+Supports `Base.process_running`, `Base.process_exited`, `Base.wait`, `Base.kill`,
+and `Base.getpid`. On Unix, when the process is a direct child of the current
+Julia process, `waitpid(..., WNOHANG)` reaps it on exit and populates `exitcode`
+and `termsignal` (`status_known == true`). Otherwise liveness is checked via
+`uv_kill(pid, 0)` and `status_known` is `false`.
+"""
+mutable struct ExternalProcess
+    pid::Int32
+    lock::ReentrantLock
+    exitnotify::Base.Event
+    exited::Threads.Atomic{Bool}
+    exitcode::Int64
+    termsignal::Int32
+    status_known::Bool
+    is_child::Bool
+
+    function ExternalProcess(pid::Integer)
+        pid > 0 || throw(ArgumentError("pid must be a positive integer, got $pid"))
+        new(
+            Int32(pid),
+            ReentrantLock(),
+            Base.Event(),
+            Threads.Atomic{Bool}(false),
+            Int64(0),
+            Int32(0),
+            false,
+            !Sys.iswindows(),
+        )
+    end
+end
+
+Base.getpid(p::ExternalProcess) = p.pid
+
+const _WNOHANG = Cint(1)
+
+function _mark_exited_locked!(p::ExternalProcess, exitcode::Int64, termsignal::Int32, status_known::Bool)
+    p.exitcode = exitcode
+    p.termsignal = termsignal
+    p.status_known = status_known
+    p.exited[] = true
+    notify(p.exitnotify)
+    return false
+end
+
+function _poll_exit_locked!(p::ExternalProcess)::Bool
+    p.exited[] && return false
+    if p.is_child
+        status = Ref{Cint}(0)
+        while true
+            r = ccall(:waitpid, Cint, (Cint, Ptr{Cint}, Cint), p.pid, status, _WNOHANG)
+            if r == p.pid
+                raw = status[]
+                sig = raw & Cint(0x7f)
+                if sig == 0
+                    return _mark_exited_locked!(p, Int64((raw >> 8) & Cint(0xff)), Int32(0), true)
+                elseif sig != Cint(0x7f)
+                    return _mark_exited_locked!(p, Int64(0), Int32(sig), true)
+                else
+                    return true
+                end
+            elseif r == 0
+                return true
+            else
+                err = Base.Libc.errno()
+                err == Base.Libc.EINTR && continue
+                if err == Base.Libc.ECHILD
+                    p.is_child = false
+                    break
+                end
+                return true
+            end
+        end
+    end
+    res = ccall(:uv_kill, Cint, (Cint, Cint), p.pid, Cint(0))
+    if res == Base.UV_ESRCH
+        return _mark_exited_locked!(p, Int64(0), Int32(0), false)
+    end
+    return true
+end
+
+function Base.process_running(p::ExternalProcess)::Bool
+    p.exited[] && return false
+    Base.@lock p.lock _poll_exit_locked!(p)
+end
+
+Base.process_exited(p::ExternalProcess)::Bool = !Base.process_running(p)
+
+function Base.kill(p::ExternalProcess, signum::Integer=Base.SIGTERM)
+    p.exited[] && return nothing
+    Base.@lock p.lock begin
+        _poll_exit_locked!(p) || return nothing
+        err = ccall(:uv_kill, Cint, (Cint, Cint), p.pid, Cint(signum))
+        if err == Base.UV_ESRCH
+            _poll_exit_locked!(p)
+        elseif err != 0
+            Base.uv_error("kill", err)
+        end
+    end
+    nothing
+end
+
+function Base.wait(p::ExternalProcess)
+    Base.process_running(p) || return nothing
+    timer = Timer(0.5; interval=1.0) do t
+        Base.process_running(p) || close(t)
+    end
+    try
+        wait(p.exitnotify)
+    finally
+        close(timer)
+    end
+    nothing
+end
+
+"""
+    Malt.Worker()
+    Malt.Worker(port::Integer, pid::Integer; kwargs...)
+    Malt.Worker(port::Integer, proc; kwargs...)
+
+Create a new `Worker`, or connect to an already-running worker process listening
+on `port` with process ID `pid` (or a process handle `proc` implementing
+`Base.process_running`, `Base.kill`, and `Base.getpid`). A `Worker` struct is a
+handle to a (separate) Julia process.
 
 # Examples
 
@@ -92,17 +215,25 @@ julia> w = Malt.Worker()
 Malt.Worker(0x0000, Process(`…`, ProcessRunning))
 ```
 
-# Keyword arguments
+# Keyword arguments (spawning)
 - `env::Vector{String}`: Environment variables to set in the worker process.
 - `exename::String`: Path to the Julia executable to use for the worker process.
 - `exeflags::Vector{String}`: Additional command-line flags to pass to the Julia executable.
 - `monitor_stdout::Bool=true`: Whether to print the stdout of the worker process to the main process's stdout. When set to `false`, you can access the stdout `Pipe` via the `worker.stdout` field after creation.
 - `monitor_stderr::Bool=true`: Same for `stderr`.
 - `connect_timeout::Real`: How many seconds to wait for the worker process to start and report its port before killing it. Defaults to the `JULIA_WORKER_TIMEOUT` environment variable, which `Distributed` (and so `Malt.DistributedStdlibWorker`) also uses, or 30 seconds if it is not set. If the worker process exits before that, the constructor throws right away.
+
+# Keyword arguments (connecting to a running process)
+- `socket::Union{Nothing,Sockets.TCPSocket}=nothing`: An already-connected socket to the worker's `serve(io)` loop (for example after an authentication handshake). When `nothing`, `Worker` connects to `port` on loopback.
+- `pid::Integer=getpid(proc)`: Process ID of the worker process.
+- `stdout::Union{Nothing,IO}=nothing`: Optional readable stream for the worker's stdout.
+- `stderr::Union{Nothing,IO}=nothing`: Optional readable stream for the worker's stderr.
+- `monitor_stdout::Bool=(stdout !== nothing)`: Whether to print `stdout` to the main process's stdout.
+- `monitor_stderr::Bool=(stderr !== nothing)`: Same for `stderr`.
 """
 mutable struct Worker <: AbstractWorker
     port::UInt16
-    proc::Base.Process
+    proc::Any
     proc_pid::Int32
 
     current_socket::Sockets.TCPSocket
@@ -111,9 +242,9 @@ mutable struct Worker <: AbstractWorker
     current_message_id::MsgID
     expected_replies::Dict{MsgID,Channel{WorkerResult}}
 
-    # Pipes used for collecting the stdout/stderr of the process
-    stdout::Pipe
-    stderr::Pipe
+    # Streams used for collecting the stdout/stderr of the process
+    stdout::Union{Nothing,IO}
+    stderr::Union{Nothing,IO}
     
     function Worker(
         ;
@@ -186,6 +317,51 @@ mutable struct Worker <: AbstractWorker
 
         return w
     end
+
+    function Worker(
+        port::Integer,
+        proc;
+        socket::Union{Nothing,Sockets.TCPSocket}=nothing,
+        pid::Union{Nothing,Integer}=nothing,
+        stdout::Union{Nothing,IO}=nothing,
+        stderr::Union{Nothing,IO}=nothing,
+        monitor_stdout::Bool=(stdout !== nothing),
+        monitor_stderr::Bool=(stderr !== nothing),
+    )
+        port_u16 = UInt16(port)
+        Base.process_running(proc) || error("Worker process is not running")
+        pid_i32 = Int32(pid === nothing ? getpid(proc) : pid)
+        sock = if socket === nothing
+            Sockets.connect(port_u16)
+        else
+            isopen(socket) || error("Worker socket is closed")
+            socket
+        end
+        _buffer_writes(sock)
+
+        w = finalizer(w -> @async(stop(w)),
+            new(
+                port_u16,
+                proc,
+                pid_i32,
+                sock,
+                MsgID(0),
+                Dict{MsgID,Channel{WorkerResult}}(),
+                stdout,
+                stderr,
+            )
+        )
+        atexit(() -> stop(w))
+        _stdio_loop(w; monitor_stdout=monitor_stdout, monitor_stderr=monitor_stderr)
+        _exit_loop(w)
+        _receive_loop(w)
+
+        return w
+    end
+end
+
+function Worker(port::Integer, pid::Integer; kwargs...)
+    return Worker(port, ExternalProcess(pid); pid=pid, kwargs...)
 end
 
 # Workaround for https://github.com/JuliaLang/julia/issues/57994
@@ -207,7 +383,7 @@ end
 Base.summary(io::IO, w::Worker) = write(io, "Malt.Worker on port $(w.port) with PID $(w.proc_pid)")
 
 function _stdio_loop(worker::Worker; monitor_stdout::Bool, monitor_stderr::Bool)
-    monitor_stdout && @async while isopen(worker.stdout) && isrunning(worker)
+    monitor_stdout && worker.stdout !== nothing && @async while isopen(worker.stdout) && isrunning(worker)
         try
             bytes = readline(worker.stdout)
             c = get(stdout, :color, false) === true
@@ -218,7 +394,7 @@ function _stdio_loop(worker::Worker; monitor_stdout::Bool, monitor_stderr::Bool)
             break
         end
     end
-    monitor_stderr && @async while isopen(worker.stderr) && isrunning(worker)
+    monitor_stderr && worker.stderr !== nothing && @async while isopen(worker.stderr) && isrunning(worker)
         try
             bytes = readline(worker.stderr)
             c = get(stderr, :color, false) === true
@@ -709,7 +885,7 @@ function interrupt(w::Worker)
         @warn "Tried to interrupt a worker that has already shut down." summary(w)
     else
         if Sys.iswindows()
-            ccall((:GenerateConsoleCtrlEvent, "Kernel32"), Bool, (UInt32, UInt32), UInt32(1), UInt32(getpid(w.proc)))
+            ccall((:GenerateConsoleCtrlEvent, "Kernel32"), Bool, (UInt32, UInt32), UInt32(1), UInt32(w.proc_pid))
         else
             Base.kill(w.proc, Base.SIGINT)
         end
