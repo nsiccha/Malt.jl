@@ -185,11 +185,31 @@ function Base.kill(p::ExternalProcess, signum::Integer=Base.SIGTERM)
     nothing
 end
 
+struct _PollExternalExit <: Function
+    proc::ExternalProcess
+    timer::Timer
+end
+
+function (poll::_PollExternalExit)()
+    try
+        while isopen(poll.timer) && Base.process_running(poll.proc)
+            try
+                wait(poll.timer)
+            catch err
+                err isa EOFError && break
+                rethrow()
+            end
+        end
+    finally
+        close(poll.timer)
+    end
+    nothing
+end
+
 function Base.wait(p::ExternalProcess)
     Base.process_running(p) || return nothing
-    timer = Timer(0.5; interval=1.0) do t
-        Base.process_running(p) || close(t)
-    end
+    timer = Timer(0.5; interval=1.0)
+    schedule(Task(_PollExternalExit(p, timer)))
     try
         wait(p.exitnotify)
     finally
@@ -916,5 +936,15 @@ function _rethrow_to_repl(e::InterruptException; rethrow_regular::Bool=false)
         rethrow(e)
     end
 end
+
+precompile(Tuple{Type{ExternalProcess}, Int32})
+precompile(Base.process_running, (ExternalProcess,))
+precompile(Base.process_exited, (ExternalProcess,))
+precompile(Base.kill, (ExternalProcess,))
+precompile(Base.kill, (ExternalProcess, Int))
+precompile(Base.kill, (ExternalProcess, Cint))
+precompile(Base.wait, (ExternalProcess,))
+precompile(Tuple{Type{_PollExternalExit}, ExternalProcess, Timer})
+precompile(Tuple{_PollExternalExit})
 
 end # module

@@ -199,6 +199,58 @@ using Sockets
             """
             @test success(`sh -c $script_sig`)
         end
+
+        # 3d. ExternalProcess wait: prompt exitnotify wakeup and no first-use timer compilation
+        let
+            script_prompt = """
+            sleep 10 &
+            wpid=\$!
+            exec $(Base.shell_escape(julia_exe)) --startup-file=no --project=$(Base.shell_escape(malt_root)) -e '
+                import Malt as m
+                wpid = parse(Int32, ARGS[1])
+                p = m.ExternalProcess(wpid)
+                @assert process_running(p)
+                t = @async wait(p)
+                sleep(0.1)
+                kill(p, Base.SIGKILL)
+                t0 = time()
+                while process_running(p) && time() - t0 < 2.0
+                    sleep(0.01)
+                end
+                wait(t)
+                @assert time() - t0 < 0.4
+                @assert process_exited(p)
+                @assert p.status_known && p.termsignal == Base.SIGKILL
+            ' "\$wpid"
+            """
+            @test success(`sh -c $script_prompt`)
+        end
+
+        if VERSION >= v"1.9"
+            dir = mktempdir()
+            try
+                trace_file = joinpath(dir, "wait_trace.jl")
+                script_trace = """
+                sleep 0.8 &
+                wpid=\$!
+                exec $(Base.shell_escape(julia_exe)) --startup-file=no --project=$(Base.shell_escape(malt_root)) --trace-compile=$(Base.shell_escape(trace_file)) -e '
+                    import Malt as m
+                    wpid = parse(Int32, ARGS[1])
+                    p = m.ExternalProcess(wpid)
+                    @assert process_running(p)
+                    wait(p)
+                    @assert process_exited(p) && p.status_known && p.exitcode == 0
+                ' "\$wpid"
+                """
+                @test success(`sh -c $script_trace`)
+                trace = read(trace_file, String)
+                @test !occursin("Base.Timer", trace)
+                @test !occursin("_PollExternalExit", trace)
+                @test !occursin("Tuple{typeof(Base.wait), Malt.ExternalProcess}", trace)
+            finally
+                rm(dir; recursive=true, force=true)
+            end
+        end
     end
 
     # 4. Connecting to a dead process or closed socket fails cleanly
